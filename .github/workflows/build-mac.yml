@@ -1,0 +1,70 @@
+# Builds the Mac app on GitHub's Mac machines.
+# Download it from the run's page (Actions tab -> the run -> Artifacts), or from a Release
+# when you push a tag such as v0.2.
+name: Build Mac app and web version
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # only used to attach the zips to a Release on a v* tag
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest       # Apple Silicon (M1 and later)
+          - runner: macos-15-intel     # older Intel Macs
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        env:
+          PYTHON: python
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '0.1.0' }}
+        run: |
+          export APP_VERSION="${APP_VERSION#v}"
+          bash packaging/build-mac.sh
+
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          for t in tests/test_app.py tests/test_loose_erg.py tests/test_offline.py; do
+            .venv-mac/bin/python "$t"
+          done
+
+      - name: Check the app starts
+        run: dist/SimpleTrainer.app/Contents/MacOS/SimpleTrainer --help
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimpleTrainer-mac-${{ runner.arch }}
+          path: dist/SimpleTrainer-mac-*.zip
+          if-no-files-found: error
+
+      - name: Attach to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/SimpleTrainer-mac-*.zip
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 web/bundle.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimpleTrainer-web
+          path: dist/SimpleTrainer-web.html

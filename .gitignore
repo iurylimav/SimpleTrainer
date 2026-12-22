@@ -1,0 +1,17 @@
+# environments and build output
+.venv/
+.venv-mac/
+build/
+dist/
+__pycache__/
+*.pyc
+.DS_Store
+
+# personal data: riders, settings, rides, logs, calibration results
+data/*
+!data/workouts/
+logs/
+runs/
+*.log
+calibrations.csv
+powertests.csv

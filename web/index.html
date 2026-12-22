@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simple Trainer</title>
+<style>
+:root {
+  --bg: #17181b; --panel: #222429; --tile: #2a2d33; --line: #3a3e46; --text: #e8e8ea; --dim: #9a9ca3;
+  --faint: #6c6f77; --ok: #b5f2b5; --warn: #f2c46b; --bad: #f28b82; --accent: #4b8bf5;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 14px/1.35 "Segoe UI", system-ui, -apple-system, sans-serif; }
+button { font: inherit; color: var(--text); background: var(--tile); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover { border-color: #5a5f6a; } button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.on { background: #34507f; border-color: var(--accent); }
+input, select { font: inherit; color: var(--text); background: #1b1c20; border: 1px solid var(--line);
+  border-radius: 5px; padding: 5px 7px; }
+input[type=number] { width: 90px; }
+.hidden { display: none !important; }
+.screen { height: 100%; display: flex; flex-direction: column; }
+
+/* start screen */
+#start { align-items: center; justify-content: center; gap: 18px; }
+#start h1 { margin: 0; font-weight: 600; letter-spacing: .3px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; width: min(460px, 94vw); }
+#riders { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.rider { display: flex; align-items: center; gap: 8px; }
+.rider button.pick { flex: 1; text-align: left; padding: 10px 14px; }
+.rider .sub { color: var(--dim); font-size: 12px; }
+.form { display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center; }
+.form label { color: var(--dim); }
+.note { color: var(--dim); font-size: 12.5px; }
+.bad { color: var(--bad); }
+
+/* ride screen */
+#bar { display: flex; gap: 6px; align-items: center; padding: 8px 10px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+#bar .grow { flex: 1; }
+#bar button { padding: 6px 10px; }
+#bar .who { color: var(--dim); margin-right: 6px; }
+#modes button { border-radius: 0; margin-left: -1px; } #modes button:first-child { border-radius: 6px 0 0 6px; }
+#modes button:last-child { border-radius: 0 6px 6px 0; }
+#main { flex: 1; display: grid; grid-template-rows: auto auto 1fr auto; gap: 10px; padding: 10px; min-height: 0; }
+#power { display: grid; grid-template-columns: 1fr 2fr 1fr; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+.side { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.side .v { font-size: clamp(36px, 6vw, 64px); font-weight: 600; font-variant-numeric: tabular-nums; }
+.side .u { color: var(--dim); font-size: 13px; text-transform: uppercase; letter-spacing: 1px; }
+.center { display: flex; flex-direction: column; align-items: center; }
+#pw { font-size: clamp(72px, 13vw, 150px); font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+#pw.in { color: var(--ok); } #pw.hi { color: var(--bad); } #pw.lo { color: var(--warn); }
+.center .u { color: var(--dim); font-size: 13px; letter-spacing: 1px; text-transform: uppercase; }
+#sub1, #sub2 { color: var(--dim); font-size: 15px; font-variant-numeric: tabular-nums; margin-top: 4px; }
+#sub1 b { color: var(--text); font-weight: 600; }
+#step { position: relative; height: 34px; background: var(--tile); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+#stepFill { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); opacity: .75; transition: width .25s linear; }
+#stepText { position: absolute; inset: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; font-weight: 600; text-shadow: 0 1px 2px #000a; }
+#graphBox { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-height: 180px; }
+#graph { position: absolute; inset: 0; width: 100%; height: 100%; }
+#tip { position: absolute; pointer-events: none; background: #111317ee; border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font-size: 12.5px; white-space: nowrap; }
+#legend { position: absolute; right: 10px; top: 6px; font-size: 12px; color: var(--dim); display: flex; gap: 12px; }
+#legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+#controls { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+#controls .sep { width: 10px; }
+#win { color: var(--dim); min-width: 150px; text-align: center; }
+#status { display: flex; gap: 18px; align-items: center; padding: 7px 12px; background: var(--panel); border-top: 1px solid var(--line); font-size: 13px; cursor: pointer; }
+#status .k { color: var(--dim); } #status .grow { flex: 1; }
+#msg { color: var(--warn); }
+
+/* devices + dialogs */
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 18px; max-width: 94vw; }
+dialog::backdrop { background: #0009; }
+#devices .boxes { display: grid; grid-template-columns: repeat(3, minmax(220px, 1fr)); gap: 12px; margin: 12px 0; }
+.dbox { background: var(--tile); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.dbox.ok { border-color: #4c8a4c; }
+.dbox h3 { margin: 0; font-size: 15px; }
+.dbox .state { min-height: 38px; }
+.dbox .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.ok { color: var(--ok); } .warn { color: var(--warn); } .dim { color: var(--faint); }
+.row { display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
+#summary pre { font: inherit; white-space: pre-wrap; }
+kbd { background: #111; border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; font-size: 12px; }
+@media (max-width: 760px) { #devices .boxes { grid-template-columns: 1fr; } .form { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+
+<!-- ======================================================= start: who's riding -->
+<div id="start" class="screen">
+  <h1>Simple Trainer</h1>
+  <div class="card">
+    <div class="note" id="nobt"></div>
+    <b>Who's riding?</b>
+    <div id="riders"></div>
+    <div class="row" style="justify-content:space-between">
+      <label class="note"><input type="checkbox" id="demo"> Demo mode (no bike needed)</label>
+      <button id="addRider">Add rider</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================================================= ride -->
+<div id="ride" class="screen hidden">
+  <div id="bar">
+    <span class="who" id="who"></span>
+    <button id="loadWk" title="Load a FIT workout (TrainingPeaks / Garmin export)">Load workout</button>
+    <button id="sampleWk">Sample workout</button>
+    <button id="clearWk">No workout</button>
+    <input type="file" id="fitFile" accept=".fit" class="hidden">
+    <span class="grow"></span>
+    <span id="modes"><button data-m="ERG" class="on">ERG</button><button data-m="SLOPE">SLOPE</button><button data-m="FREE RIDE">FREE RIDE</button></span>
+    <button id="devBtn">Devices</button>
+    <button id="riderBtn">Rider</button>
+    <button id="startBtn" class="primary">Start</button>
+    <button id="finishBtn" disabled>Finish…</button>
+  </div>
+  <div id="main">
+    <div id="power">
+      <div class="side"><div class="v" id="cad">--</div><div class="u">rpm</div></div>
+      <div class="center">
+        <div class="u">pedal power · 5 s</div>
+        <div id="pw">--</div>
+        <div id="sub1"></div>
+        <div id="sub2"></div>
+      </div>
+      <div class="side"><div class="v" id="hr">--</div><div class="u">bpm</div></div>
+    </div>
+    <div id="step"><div id="stepFill"></div><div id="stepText"><span id="stepName">No workout: manual ERG</span><span id="stepLeft"></span></div></div>
+    <div id="graphBox">
+      <canvas id="graph"></canvas>
+      <div id="legend"><span><i style="background:#fff"></i>Pedals</span><span id="lgTr"><i style="background:#c9a36b"></i>Trainer</span><span><i style="background:repeating-linear-gradient(90deg,#9aa0aa 0 5px,transparent 5px 8px)"></i>Target</span></div>
+      <div id="tip" class="hidden"></div>
+    </div>
+    <div id="controls">
+      <button id="minus" title="-  (key -)">−</button><button id="plus" title="+  (key +)">+</button>
+      <span class="sep"></span>
+      <button id="narrow" title="window narrower  ([)">[</button><span id="win"></span><button id="wider" title="window wider  (])">]</button>
+      <button id="unit" title="window in % or W  (W)">% / W</button>
+      <button id="strict" title="strict ERG  (S)">Strict</button>
+      <span class="sep"></span>
+      <button id="prev" title="previous step  (PgUp)">◀ Step</button><button id="next" title="next step  (PgDown)">Step ▶</button>
+      <button id="pause" title="pause  (Space)">Pause</button>
+      <span class="sep"></span>
+      <label class="note"><input type="checkbox" id="showTr"> trainer power on graph</label>
+      <span class="grow"></span>
+      <span class="note">Keys: <kbd>+</kbd><kbd>-</kbd> <kbd>[</kbd><kbd>]</kbd> <kbd>W</kbd> <kbd>PgUp</kbd><kbd>PgDn</kbd> <kbd>Space</kbd> <kbd>S</kbd></span>
+    </div>
+  </div>
+  <div id="status" title="Devices">
+    <span><span class="k">Trainer:</span> <span id="stTrainer"></span></span>
+    <span><span class="k">Pedals:</span> <span id="stPedals"></span></span>
+    <span><span class="k">Heart Rate:</span> <span id="stHrm"></span></span>
+    <span class="grow"></span><span id="msg"></span><span class="k" id="ctl"></span>
+  </div>
+</div>
+
+<!-- ======================================================= devices -->
+<dialog id="devices">
+  <b style="font-size:16px">Devices</b>
+  <div class="note">Saved devices connect by themselves when they are heard. To pick another one, press <b>Search</b> and choose it in the browser's list.</div>
+  <div class="boxes">
+    <div class="dbox" data-slot="trainer"><h3>Trainer</h3><div class="state"></div><div class="note hint">Pedal a few strokes to wake it.</div>
+      <div class="btns"><button class="search">Search…</button><button class="drop">Disconnect</button></div></div>
+    <div class="dbox" data-slot="pedals"><h3>Pedals</h3><div class="state"></div><div class="note hint">Spin the cranks to wake them.</div>
+      <div class="btns"><button class="search">Search…</button><button class="drop">Disconnect</button></div></div>
+    <div class="dbox" data-slot="hrm"><h3>Heart Rate</h3><div class="state"></div><div class="note hint">Wet the strap and put it on.</div>
+      <div class="btns"><button class="search">Search…</button><button class="drop">No strap</button></div></div>
+  </div>
+  <div class="row"><span class="note" id="devNote"></span><button id="devClose">Close</button></div>
+</dialog>
+
+<!-- ======================================================= rider edit -->
+<dialog id="riderDlg">
+  <b style="font-size:16px" id="riderTitle">Rider</b>
+  <div class="form" style="margin:12px 0">
+    <label>Name</label><input id="fName">
+    <label>FTP (W)</label><input id="fFtp" type="number" min="50" max="600">
+    <label>Weight (kg)</label><input id="fKg" type="number" min="30" max="200" step="0.5">
+    <label>Bike (kg)</label><input id="fBike" type="number" min="3" max="30" step="0.5">
+    <label>Tolerance window</label><span><input id="fWin" type="number" min="0" max="100" step="1"> <select id="fWinMode"><option value="pct">% of target</option><option value="w">W</option></select></span>
+    <label>Use workout's range</label><span><input id="fFromFile" type="checkbox"> <span class="note">when the step has one</span></span>
+    <label>+/- step</label><span><input id="fStepW" type="number" min="1" max="50"> W, <input id="fStepPct" type="number" min="1" max="10"> % intensity</span>
+    <label>Slope step (%)</label><input id="fStepSlope" type="number" min="0.1" max="5" step="0.1">
+    <label>Free ride resistance (%)</label><input id="fFree" type="number" min="0" max="100">
+    <label>Zones (upper % FTP)</label><input id="fZones" placeholder="55, 75, 90, 105, 120, 150">
+  </div>
+  <div class="row"><span class="bad" id="riderErr"></span><button id="riderDel" class="hidden">Delete rider</button><button id="riderCancel">Cancel</button><button id="riderOk" class="primary">Save</button></div>
+</dialog>
+
+<dialog id="finishDlg">
+  <b style="font-size:16px">Finish this ride?</b>
+  <p class="note">Discard keeps nothing: no FIT or CSV, and the power match learned in this ride is not saved.</p>
+  <div class="row"><button id="fdKeep">Keep riding</button><button id="fdDiscard">Discard ride</button><button id="fdSave" class="primary">Save ride</button></div>
+</dialog>
+
+<dialog id="summary">
+  <b style="font-size:16px">Ride finished</b>
+  <pre id="sumText"></pre>
+  <div class="row"><button id="dlFit">Download FIT</button><button id="dlCsv">Download CSV</button><button id="sumClose" class="primary">Close</button></div>
+</dialog>
+
+<script src="core.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
