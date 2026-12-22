@@ -220,14 +220,18 @@ const USER_DEFAULTS = {
   trainer: null, pedals: null, hrm: null,          // {id, name} of the Bluetooth device
   power_match: {}, window: { mode: "pct", pct: 10, w: 15, from_file: true },
   steps: { target_w: 5, intensity_pct: 1, slope_pct: 0.5 }, free_ride_resistance: 20, last_ride: null,
+  // ERG "spiral of death": under rpm for seconds -> fixed resistance, ramp back when cadence returns
+  low_cadence: { enabled: true, rpm: 50, seconds: 3, resistance: 10 },
 };
+const LOWCAD = { backRpm: 5, backS: 2, rampS: 10 };
+const RESUME = { key: "simpletrainer.web.resume", maxAge: 3600 };
 const Store = {
   key: "simpletrainer.web.v1",
   load() {
     try { return JSON.parse(localStorage.getItem(this.key)) || {}; } catch { return {}; }
   },
   save(d) { localStorage.setItem(this.key, JSON.stringify(d)); },
-  data() { const d = this.load(); d.users ||= {}; d.settings ||= { crr: 0.004, last_user: null, show_trainer: false }; return d; },
+  data() { const d = this.load(); d.users ||= {}; d.settings ||= { crr: 0.004, last_user: null, show_trainer: false }; d.settings.pip_style ||= "whole"; return d; },
 };
 function merge(def, d) {
   const o = structuredClone(def);
@@ -435,6 +439,7 @@ class RideEngine {
     this.stepKey = null; this.target = null; this.samples = []; this.laps = []; this.lapStart = null; this.lapStep = null;
     this.npLap = new NormalizedPower(); this.npRide = new NormalizedPower();
     this.startUnix = Date.now() / 1000; this.finished = false;
+    this.lc = { state: null, below: null, ok: null, t0: 0, w0: 0 };
     this.sender.sendOnce("cfg", [user.weight_kg, user.bike_kg]);
   }
   currentTarget() {
@@ -476,7 +481,17 @@ class RideEngine {
     this.rideT += dt; this.distance += (tr.speed || 0) / 3.6 * dt;
     if (this.player && this.player.tick(dt)) this.lap();
     const kind = this.applyTarget(now);
-    if (kind === "erg") {
+    const low = kind === "erg" ? this.lowCadence(now, cad, tW) : null;
+    if (kind !== "erg") { this.lc.state = null; this.lc.below = null; }
+    if (low) {
+      this.send(low[0], low[1], now);
+      this.ctl.lastT = null;                         // no learning, no big dt when control comes back
+      const lc = this.user.low_cadence, isLow = this.lc.state === "low";
+      Object.assign(L, { control: isLow ? "LOW CADENCE" : "RAMP UP", target: this.ctl.target, window: this.ctl.window, inWindow: null,
+        pedalsAvg: this.ctl.pedalAvg != null ? this.ctl.pedalAvg : this.avgPedals() });
+      L.messages.push(isLow ? `cadence under ${lc.rpm} rpm: fixed ${Math.round(lc.resistance)} % until you're back above ${lc.rpm + LOWCAD.backRpm} rpm`
+        : "cadence back: ramping up to the target");
+    } else if (kind === "erg") {
       const cmd = this.ctl.update(now, pW, tW, cad, pedalsOk || !pm, tr.speed);
       if (!pm) { cmd.kind = "erg"; cmd.value = this.ctl.target; }
       this.send(cmd.kind, cmd.value, now);
@@ -495,6 +510,61 @@ class RideEngine {
     }
     L.txFailed = this.sender.failed;
     if (this.rideT - this.lastRec >= 1) { this.lastRec = this.rideT; this.record(pW, tW, cad, hr); }
+  }
+  lowCadence(now, cad, tW) {
+    // ERG "spiral of death": under the limit for a few seconds -> fixed resistance; back -> ramp to the target
+    const lc = this.user.low_cadence || USER_DEFAULTS.low_cadence, s = this.lc;
+    if (!lc.enabled) { s.state = null; s.below = null; return null; }
+    const rpm = +lc.rpm;
+    if (s.state == null) {
+      if (cad != null && cad < rpm) {
+        if (s.below == null) s.below = now;
+        if (now - s.below >= +lc.seconds) { s.state = "low"; s.ok = null; }
+      } else s.below = null;
+      if (s.state == null) return null;
+    }
+    if (s.state === "low") {
+      if (cad != null && cad >= rpm + LOWCAD.backRpm) {
+        if (s.ok == null) s.ok = now;
+        if (now - s.ok >= LOWCAD.backS) { s.state = "ramp"; s.t0 = now; s.w0 = tW || 0; }
+      } else s.ok = null;
+      if (s.state === "low") return ["res", +lc.resistance];
+    }
+    if (cad != null && cad < rpm) { s.state = null; s.below = now; }
+    const f = (now - s.t0) / LOWCAD.rampS, goal = (this.ctl.target || 0) - this.ctl.offset;
+    if (f >= 1 || goal <= s.w0) { s.state = null; return null; }
+    return ["erg", s.w0 + (goal - s.w0) * f];
+  }
+  // ---------------- resume after a crash: the whole state, samples included (localStorage)
+  snapshot() {
+    const p = this.player, lapInt = p && this.lapStep != null ? p.w.steps[this.lapStep].intensity : null;
+    return { version: 1, savedAt: Date.now() / 1000, user: this.user.name, workout: p ? p.w : null,
+      player: p ? { index: p.index, inStep: p.inStep, intensity: p.intensity, finished: p.finished } : null,
+      mode: this.mode, manualTarget: this.manualTarget, grade: this.grade, strict: this.strict,
+      windowFromFile: this.windowFromFile, ownWindow: this.ownWindow, rideT: this.rideT, distance: this.distance,
+      startUnix: this.startUnix, laps: this.laps, lapStart: this.lapStart, lapStep: this.lapStep, lapIntensity: lapInt,
+      samples: this.samples };
+  }
+  restore(snap, where = "stopped") {
+    const p = this.player, s = snap.player;
+    if (p && s) {
+      p.intensity = s.intensity || 1;
+      if (where === "start") { p.index = 0; p.inStep = 0; p.finished = false; }
+      else { p.index = s.index; p.finished = s.finished; p.inStep = where === "step" ? 0 : s.inStep; }
+    }
+    Object.assign(this, { mode: snap.mode || this.mode, manualTarget: snap.manualTarget || this.manualTarget, grade: snap.grade || 0,
+      strict: !!snap.strict, windowFromFile: snap.windowFromFile !== false, rideT: snap.rideT || 0, distance: snap.distance || 0,
+      startUnix: snap.startUnix || this.startUnix });
+    if (snap.ownWindow) { this.ownWindow = snap.ownWindow; [this.ctl.cfg.window_w, this.ctl.cfg.window_pct] = this.ownWindow; }
+    this.samples = snap.samples || [];
+    this.laps = resumeLaps(snap);
+    this.lapStart = null; this.lapStep = null;
+    for (const r of this.samples) {
+      this.npRide.add(r.power != null ? r.power : r.trainer_power);
+      this.history.push({ t: r.ride_s, x: r.x != null ? r.x : r.ride_s, pedals: r.power, trainer: r.trainer_power, hr: r.hr, cadence: r.cadence, target: r.target });
+    }
+    this.live.npRide = this.npRide.value;
+    this.lastRec = this.rideT; this.stepKey = null;
   }
   avgPedals() { const h = this.history.slice(-5).map(s => s.pedals).filter(v => v != null); return h.length ? h.reduce((a, b) => a + b) / h.length : null; }
   send(kind, value, now) {
@@ -516,7 +586,7 @@ class RideEngine {
     const unix = Date.now() / 1000;
     if (this.lapStart == null) { this.lapStart = unix; this.lapStep = this.player ? this.player.index : null; }
     this.samples.push({ t: unix, power: pW, trainer_power: tW, target: this.target, hr, cadence: cad,
-      speed: (this.tr.speed || 0) / 3.6, distance: this.distance, ride_s: Math.round(this.rideT), mode: this.mode,
+      speed: (this.tr.speed || 0) / 3.6, distance: this.distance, ride_s: Math.round(this.rideT), x: this.graphX(), mode: this.mode,
       control: this.live.control || "", step: this.player && this.player.step ? this.player.step.name : "",
       offset: this.ctl.offset, resistance: this.ctl.resistance, grade: this.mode === SLOPE ? this.grade : "",
       intensity: this.player ? Math.round(this.player.intensity * 100) : "" });
@@ -574,6 +644,20 @@ class RideEngine {
       fit: this.samples.length ? writeActivity(this.samples, this.laps, this.startUnix, this.rideT) : null,
       csv: this.samples.length ? toCsv(this.samples) : null };
   }
+}
+
+// the snapshot's laps plus the lap that was running when the ride stopped
+function resumeLaps(snap) {
+  const laps = (snap.laps || []).map(l => ({ ...l })), smp = snap.samples || [];
+  const end = smp.length ? smp[smp.length - 1].t : snap.savedAt;
+  if (snap.lapStart != null && end - snap.lapStart >= 1) laps.push({ start: snap.lapStart, end, step: snap.lapStep, intensity: snap.lapIntensity });
+  return laps;
+}
+// an interrupted ride saved as it was -> { fit, csv } or null
+function salvageRide(snap) {
+  const smp = snap.samples || [];
+  if (!smp.length) return null;
+  return { fit: writeActivity(smp, resumeLaps(snap), snap.startUnix || smp[0].t, smp[smp.length - 1].ride_s), csv: toCsv(smp) };
 }
 
 function toCsv(samples) {

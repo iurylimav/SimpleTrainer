@@ -224,6 +224,118 @@ def test_engine_workout_ride():
     assert u2["last_ride"]
 
 
+
+def test_low_cadence_switch():
+    """ERG spiral of death: under 50 rpm for 3 s -> fixed resistance; back -> ramp to target."""
+    import asyncio
+    from simpletrainer.engine import RideEngine
+    d = Path(tempfile.mkdtemp())
+    user = PR.Users(d).create("Rider A", ftp=250)
+    settings = PR.Settings(d)
+    clock = Clock()
+
+    async def main():
+        tr = FakeTrainer(); pm = FakePedals(tr); hr = FakeHr()
+        e = RideEngine(user, settings, tr, pm, hr, manual_target=200, clock=clock)
+        await _ride(e, clock, 20)
+        assert e.live.control not in ("LOW CADENCE", "RAMP UP")
+        pm.cadence = 40
+        await _ride(e, clock, 2.5)
+        assert e.live.control not in ("LOW CADENCE", "RAMP UP"), e.live.control   # not yet 3 s
+        await _ride(e, clock, 1.0)
+        assert e.live.control == "LOW CADENCE", e.live.control
+        assert tr.cmds[-1] == ("res", 10.0), tr.cmds[-1]
+        await _ride(e, clock, 10)
+        assert e.live.control == "LOW CADENCE"
+        pm.cadence = 53                                 # above 50 but not 55: stays low
+        await _ride(e, clock, 5)
+        assert e.live.control == "LOW CADENCE"
+        pm.cadence = 80
+        await _ride(e, clock, 2.5)
+        assert e.live.control == "RAMP UP", e.live.control
+        ergs = []
+        for _ in range(20):
+            await _ride(e, clock, 0.5)
+            if tr.cmds[-1][0] == "erg" and e.live.control == "RAMP UP":
+                ergs.append(tr.cmds[-1][1])
+        assert len(ergs) >= 5 and ergs == sorted(ergs) and ergs[0] < 120, ergs   # climbs from ~60 W
+        assert e.live.control not in ("LOW CADENCE", "RAMP UP"), e.live.control
+        user["low_cadence"]["enabled"] = False         # setting off: never switches
+        pm.cadence = 30
+        await _ride(e, clock, 10)
+        assert e.live.control not in ("LOW CADENCE", "RAMP UP")
+        await e.discard()
+    asyncio.run(main())
+
+
+def test_resume_after_crash():
+    import asyncio
+    import fitdecode
+    from simpletrainer import resume
+    from simpletrainer.engine import RideEngine
+    from simpletrainer.workout import parse_fit
+    d = Path(tempfile.mkdtemp())
+    user = PR.Users(d).create("Rider A", ftp=250)
+    settings = PR.Settings(d)
+    w = parse_fit(_sample(d))
+    clock, wall = Clock(), Clock()
+    wall.t = 1766000000.0
+    wallclock = lambda: wall.t + clock.t
+    snap_path = resume.path(d)
+
+    async def crash():
+        tr = FakeTrainer(); pm = FakePedals(tr); hr = FakeHr()
+        e = RideEngine(user, settings, tr, pm, hr, workout=w, data_dir=d, pm_key="T|P",
+                       clock=clock, wallclock=wallclock)
+        e.snapshot_path = snap_path
+        await _ride(e, clock, 70)
+        e.next_step()
+        await _ride(e, clock, 40)
+        e.plus()
+        await _ride(e, clock, 5)
+        return e                                         # no finish: the app "crashed"
+    e1 = asyncio.run(crash())
+    snap = resume.load(d)
+    assert snap and snap["user"] == "Rider A" and snap["player"]["index"] == 1, snap
+    assert abs(snap["player"]["in_step"] - 45) < 1.5 and abs(snap["player"]["intensity"] - 1.01) < 1e-6
+    assert resume.age_s(snap, wallclock()) < 2
+    assert resume.workout_of(snap).steps[1].name == w.steps[1].name
+
+    for where, idx, in_step in (("stopped", 1, 45), ("step", 1, 0), ("start", 0, 0)):
+        async def again():
+            tr = FakeTrainer(); pm = FakePedals(tr); hr = FakeHr()
+            e = RideEngine(user, settings, tr, pm, hr, workout=resume.workout_of(snap), data_dir=d,
+                           pm_key="T|P", clock=clock, wallclock=wallclock)
+            e.snapshot_path = snap_path
+            e.restore(snap, where)
+            assert e.player.index == idx and abs(e.player.in_step - in_step) < 1.5, (where, e.player.index, e.player.in_step)
+            assert abs(e.ride_t - 115) < 1.5 and len(e.history) >= 110 and e.live.np_ride
+            return e
+        e2 = asyncio.run(again())
+
+    async def finish():                                  # carry on from "start over" e2 and save
+        clock.t += 300                                   # 5 min between crash and resume
+        await _ride(e2, clock, 30)
+        return await e2.finish()
+    s = asyncio.run(finish())
+    assert not snap_path.exists()                        # a clean finish removes the snapshot
+    assert abs(s["seconds"] - 145) < 2, s["seconds"]
+    recs, laps = [], []
+    with fitdecode.FitReader(str(s["fit"]), check_crc=fitdecode.CrcCheck.RAISE) as fr:
+        for f in fr:
+            if isinstance(f, fitdecode.FitDataMessage) and f.name == "record":
+                recs.append(f)
+            if isinstance(f, fitdecode.FitDataMessage) and f.name == "lap":
+                laps.append(f)
+    assert len(recs) >= 140, len(recs)                   # before and after the crash, one file
+    assert len(laps) >= 3, len(laps)
+
+    # an old snapshot is saved as it was
+    snap["saved_at"] -= 7200
+    fit = resume.salvage(snap)
+    assert fit and fit.exists()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

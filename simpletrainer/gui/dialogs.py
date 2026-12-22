@@ -123,12 +123,25 @@ class UserDialog(QDialog):
         self.st_i = QSpinBox(); self.st_i.setRange(1, 10); self.st_i.setValue(st["intensity_pct"]); self.st_i.setSuffix(" %")
         self.st_s = QDoubleSpinBox(); self.st_s.setRange(0.1, 5); self.st_s.setSingleStep(0.1)
         self.st_s.setValue(st["slope_pct"]); self.st_s.setSuffix(" %")
+        lc = d["low_cadence"]
+        self.lc_on = QCheckBox("Switch ERG to fixed resistance when cadence drops")
+        self.lc_on.setToolTip("Avoids the ERG \"spiral of death\": at low cadence ERG makes it ever "
+                              "harder to turn the pedals. Back to the target with a 10 s ramp.")
+        self.lc_on.setChecked(lc["enabled"])
+        self.lc_rpm = QSpinBox(); self.lc_rpm.setRange(20, 90); self.lc_rpm.setValue(int(lc["rpm"]))
+        self.lc_rpm.setSuffix(" rpm")
+        self.lc_s = QSpinBox(); self.lc_s.setRange(1, 15); self.lc_s.setValue(int(lc["seconds"]))
+        self.lc_s.setSuffix(" s")
+        self.lc_res = QDoubleSpinBox(); self.lc_res.setRange(0, 60); self.lc_res.setDecimals(0)
+        self.lc_res.setValue(lc["resistance"]); self.lc_res.setSuffix(" %")
         for label, w in (("Name", self.name), ("FTP", self.ftp), ("Rider weight", self.weight),
                          ("Bike weight", self.bike), ("Zones 1-6 (% FTP)", self.zones),
                          ("Tolerance window", self.wmode), ("  window %", self.wpct),
                          ("  window W", self.ww), ("", self.wfile),
                          ("Free ride resistance", self.free), ("+/- in manual ERG", self.st_w),
-                         ("+/- in a workout", self.st_i), ("+/- in slope mode", self.st_s)):
+                         ("+/- in a workout", self.st_i), ("+/- in slope mode", self.st_s),
+                         ("Low cadence", self.lc_on), ("  below", self.lc_rpm), ("  for", self.lc_s),
+                         ("  fixed resistance", self.lc_res)):
             f.addRow(label, w)
         if user:
             p, h = user["pedals"], user["hrm"]
@@ -154,7 +167,9 @@ class UserDialog(QDialog):
                               "from_file": self.wfile.isChecked()},
                       free_ride_resistance=self.free.value(),
                       steps={"target_w": self.st_w.value(), "intensity_pct": self.st_i.value(),
-                             "slope_pct": self.st_s.value()})
+                             "slope_pct": self.st_s.value()},
+                      low_cadence={"enabled": self.lc_on.isChecked(), "rpm": self.lc_rpm.value(),
+                                   "seconds": self.lc_s.value(), "resistance": self.lc_res.value()})
         try:
             if self.user is None:
                 self.user = self.users.create(self.name.text(), **fields)
@@ -175,7 +190,8 @@ class UserDialog(QDialog):
 ACTION_NAMES = {"plus": "+ (target / intensity / slope)", "minus": "- (target / intensity / slope)",
                 "window_narrower": "Window narrower", "window_wider": "Window wider",
                 "window_unit": "Window % <-> W", "next_step": "Next step",
-                "prev_step": "Previous step", "pause": "Pause / resume", "strict": "Strict ERG"}
+                "prev_step": "Previous step", "pause": "Pause / resume", "strict": "Strict ERG",
+                "pip": "PiP window (open / close)"}
 
 
 class SettingsDialog(QDialog):
@@ -212,6 +228,11 @@ class SettingsDialog(QDialog):
         self.crr = QDoubleSpinBox(); self.crr.setDecimals(4); self.crr.setRange(0.001, 0.02)
         self.crr.setSingleStep(0.0005); self.crr.setValue(settings["crr"])
         f.addRow("Slope mode rolling resistance", self.crr)
+        self.pip_style = QComboBox()
+        self.pip_style.addItem("Faded fill across the whole PiP", "whole")
+        self.pip_style.addItem("Bar along the bottom", "bar")
+        self.pip_style.setCurrentIndex(0 if settings["pip"].get("style", "whole") == "whole" else 1)
+        f.addRow("PiP step progress", self.pip_style)
         names = [t.get("name") or t.get("address") or "?" for t in settings["trainers"]]
         f.addRow("Known trainers", QLabel(", ".join(names) if names else
                                           "none yet (found automatically)"))
@@ -228,5 +249,6 @@ class SettingsDialog(QDialog):
         dev = self.remote.currentData()
         self.settings["remote"] = {"device": dev, "name": self.remote.currentText() if dev else None}
         self.settings["crr"] = self.crr.value()
+        self.settings["pip"]["style"] = self.pip_style.currentData()
         self.settings.save()
         self.accept()

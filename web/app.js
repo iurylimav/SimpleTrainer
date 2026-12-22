@@ -144,6 +144,7 @@ class DemoHr {
 const app = {
   data: Store.data(), user: null, demo: false, dev: { trainer: null, pedals: null, hrm: null },
   workout: null, engine: null, mode: ERG, manualTarget: 150, wakeLock: null, lastResult: null,
+  resume: null, lastSnap: -99, pip: null,
   save() { if (this.user) this.data.users[this.user.name] = this.user; Store.save(this.data); },
 };
 function hasDev(slot) { const d = app.dev[slot]; return !!(d && d.state === "ok"); }
@@ -235,6 +236,15 @@ const ui = {
     $("#unit").onclick = () => this.act("unit"); $("#strict").onclick = () => this.act("strict");
     $("#prev").onclick = () => this.act("prev"); $("#next").onclick = () => this.act("next");
     $("#pause").onclick = () => this.act("pause");
+    $("#pipBtn").onclick = () => pip.toggle();
+    $("#pipStyle").value = app.data.settings.pip_style || "whole";
+    $("#pipStyle").onchange = e => { app.data.settings.pip_style = e.target.value; Store.save(app.data); pip.restyle(); };
+    for (const id of ["#rsStopped", "#rsStep", "#rsStart"]) $(id).onclick = e => this.resumeChoice(e.target.dataset.w);
+    $("#rsLater").onclick = () => $("#resumeDlg").close();
+    $("#rsDiscard").onclick = () => {
+      if (!confirm("Delete the interrupted ride? This can't be undone.")) return;
+      localStorage.removeItem(RESUME.key); $("#resumeDlg").close();
+    };
     $("#showTr").onchange = e => { app.data.settings.show_trainer = e.target.checked; app.save(); };
     $("#sumClose").onclick = () => $("#summary").close();
     $("#dlFit").onclick = () => app.lastResult && download(app.lastResult.fitName, app.lastResult.fit, "application/octet-stream");
@@ -268,6 +278,7 @@ const ui = {
     $("#fFromFile").checked = d.window.from_file !== false;
     $("#fStepW").value = d.steps.target_w; $("#fStepPct").value = d.steps.intensity_pct; $("#fStepSlope").value = d.steps.slope_pct;
     $("#fFree").value = d.free_ride_resistance; $("#fZones").value = d.zones.slice(0, 6).join(", ");
+    const lc = d.low_cadence; $("#fLcOn").checked = lc.enabled; $("#fLcRpm").value = lc.rpm; $("#fLcS").value = lc.seconds; $("#fLcRes").value = lc.resistance;
     $("#riderErr").textContent = ""; $("#riderDel").classList.toggle("hidden", !u || app.user === u);
     $("#riderDlg").showModal();
   },
@@ -283,6 +294,8 @@ const ui = {
     const mode = $("#fWinMode").value, wv = +$("#fWin").value;
     u.window = { ...u.window, mode, from_file: $("#fFromFile").checked, ...(mode === "pct" ? { pct: wv } : { w: wv }) };
     u.steps = { target_w: +$("#fStepW").value || 5, intensity_pct: +$("#fStepPct").value || 1, slope_pct: +$("#fStepSlope").value || 0.5 };
+    u.low_cadence = { enabled: $("#fLcOn").checked, rpm: clamp(+$("#fLcRpm").value || 50, 20, 90), seconds: clamp(+$("#fLcS").value || 3, 1, 15),
+      resistance: clamp(+$("#fLcRes").value || 0, 0, 60) };
     if (old && old.name !== name) delete app.data.users[old.name];
     app.data.users[name] = u;
     if (app.user && old && app.user.name === old.name) { app.user = u; this.header(); }
@@ -302,8 +315,61 @@ const ui = {
     this.header();
     try { const w = JSON.parse(localStorage.getItem("simpletrainer.web.workout") || "null"); if (w) this.setWorkout(w, false); } catch { }
     this.refreshDevices(); graph.resize();
+    this.checkResume();
     const missing = await connectSaved();
-    if (missing.length && !app.demo) this.openDevices();
+    if (missing.length && !app.demo && !$("#resumeDlg").open) this.openDevices();
+  },
+
+  // ---------------- resume after a crash or an unexpected close
+  checkResume() {
+    let snap = null;
+    try { snap = JSON.parse(localStorage.getItem(RESUME.key) || "null"); } catch { }
+    if (!snap || snap.version !== 1 || snap.user !== app.user.name) return;
+    const age = Date.now() / 1000 - snap.savedAt, when = new Date((snap.startUnix || snap.savedAt) * 1000);
+    if (age > RESUME.maxAge) {                       // too old to resume: keep it as it was
+      const r = salvageRide(snap); localStorage.removeItem(RESUME.key);
+      if (r) {
+        const name = this.rideName(snap.startUnix, snap.workout ? snap.workout.name : snap.mode);
+        app.lastResult = { fit: r.fit, csv: r.csv, fitName: name + ".fit", csvName: name + ".csv" };
+        download(app.lastResult.fitName, r.fit, "application/octet-stream");
+        $("#sumText").textContent = `A ride that stopped unexpectedly more than an hour ago was saved as it was.\n\nThe FIT file was downloaded (${app.lastResult.fitName}).`;
+        $("#summary").showModal();
+      }
+      return;
+    }
+    const w = snap.workout, s = snap.player, hhmm = when.toTimeString().slice(0, 5), ago = Math.max(1, Math.round(age / 60));
+    let text;
+    if (w && s) {
+      const st = w.steps[Math.min(s.index, w.steps.length - 1)];
+      const at = s.finished ? "the workout was done" : `step ${s.index + 1}/${w.steps.length} "${st.name}"` + (st.seconds ? `, ${mmss(Math.max(0, st.seconds - s.inStep))} left` : "");
+      text = `Your ride "${w.name}" from ${hhmm} stopped ${ago} min ago, ${mmss(snap.rideT)} into the ride, at ${at}.`;
+    } else text = `Your ${snap.mode} ride from ${hhmm} stopped ${ago} min ago, ${mmss(snap.rideT)} into the ride.`;
+    $("#resumeText").textContent = text;
+    $("#rsStep").classList.toggle("hidden", !w); $("#rsStart").classList.toggle("hidden", !w);
+    $("#rsStopped").textContent = w ? "Where it stopped" : "Continue ride";
+    this._snap = snap;
+    $("#resumeDlg").showModal();
+  },
+  resumeChoice(where) {
+    const snap = this._snap; $("#resumeDlg").close();
+    if (!snap) return;
+    this.setWorkout(snap.workout ? structuredClone(snap.workout) : null, false);
+    this.setMode(snap.mode || ERG);
+    if (!snap.workout && snap.manualTarget) app.manualTarget = snap.manualTarget;
+    app.resume = { snap, where };
+    $("#startBtn").textContent = "Resume ride";
+    if (!hasDev("trainer") && !app.demo) this.openDevices();
+  },
+  rideName(startUnix, what) {
+    const d = new Date((startUnix || Date.now() / 1000) * 1000), p = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}_` +
+      String(what || "ride").replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 40);
+  },
+  saveSnapshot(force) {
+    const e = app.engine;
+    if (!e || e.finished || !e.samples.length || (!force && e.rideT - app.lastSnap < 5)) return;
+    app.lastSnap = e.rideT;
+    try { localStorage.setItem(RESUME.key, JSON.stringify(e.snapshot())); } catch { }
   },
   header() { $("#who").textContent = `${app.user.name} · FTP ${app.user.ftp} W${app.demo ? " · demo" : ""}`; },
 
@@ -359,9 +425,19 @@ const ui = {
   },
   async startRide() {
     if (!hasDev("trainer")) return this.openDevices();
-    app.engine = this.makeEngine();
+    if (!app.resume) this.saveStaleSnapshot();
+    app.engine = this.makeEngine(); app.lastSnap = -99;
+    if (app.resume) { app.engine.restore(app.resume.snap, app.resume.where); app.resume = null; }
+    $("#startBtn").textContent = "Start";
     $("#startBtn").disabled = true; $("#finishBtn").disabled = false;
     try { app.wakeLock = await navigator.wakeLock?.request("screen"); } catch { }
+  },
+  saveStaleSnapshot() {                             // an interrupted ride nobody resumed: download it
+    let snap = null;
+    try { snap = JSON.parse(localStorage.getItem(RESUME.key) || "null"); } catch { }
+    localStorage.removeItem(RESUME.key);
+    const r = snap && snap.version === 1 && salvageRide(snap);
+    if (r) download(this.rideName(snap.startUnix, snap.workout ? snap.workout.name : snap.mode) + ".fit", r.fit, "application/octet-stream");
   },
   finish() {
     const e = app.engine; if (!e || e.finished) return;
@@ -370,19 +446,18 @@ const ui = {
   async endRide(save) {
     $("#finishDlg").close();
     const e = app.engine; if (!e || e.finished) return;
+    localStorage.removeItem(RESUME.key);
     if (!save) {
       await e.discard(); app.engine = null;
       $("#finishBtn").disabled = true; this.refreshDevices(); graph.draw();
       try { app.wakeLock && app.wakeLock.release(); } catch { }
       return;
     }
-    const r = await e.finish(); app.save();
+    const r = await e.finish(); app.save(); localStorage.removeItem(RESUME.key);
     $("#finishBtn").disabled = true; this.refreshDevices();
     try { app.wakeLock && app.wakeLock.release(); } catch { }
     if (!r || !r.fit) return this.note("Nothing recorded.");
-    const d = new Date(e.startUnix * 1000), p = n => String(n).padStart(2, "0");
-    const base = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}_` +
-      (app.workout ? app.workout.name : e.mode.toLowerCase().replace(/ /g, "")).replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 40);
+    const base = this.rideName(e.startUnix, app.workout ? app.workout.name : e.mode.toLowerCase().replace(/ /g, ""));
     app.lastResult = { fit: r.fit, csv: r.csv, fitName: base + ".fit", csvName: base + ".csv" };
     download(app.lastResult.fitName, r.fit, "application/octet-stream");
     $("#sumText").textContent = `Time ${mmss(r.seconds)}   Distance ${r.km.toFixed(1)} km\n` +
@@ -402,9 +477,11 @@ const ui = {
     if (!e || e.finished) return;
     ({ narrow: () => e.windowStep(-1), wider: () => e.windowStep(1), unit: () => e.windowUnit(), strict: () => e.toggleStrict(),
       prev: () => e.prevStep(), next: () => e.nextStep(), pause: () => e.togglePause() })[a]();
+    this.saveSnapshot(true);
   },
   key(ev) {
-    if (ev.target.matches("input, select, textarea") || document.querySelector("dialog[open]") || $("#ride").classList.contains("hidden")) return;
+    if (ev.target.matches?.("input, select, textarea") || document.querySelector("dialog[open]") || $("#ride").classList.contains("hidden")) return;
+    if (ev.key === "p" || ev.key === "P") { ev.preventDefault(); return pip.toggle(); }
     const k = ev.key, map = { "+": "plus", "=": "plus", "-": "minus", "_": "minus", "[": "narrow", "]": "wider", w: "unit", W: "unit",
       PageDown: "next", PageUp: "prev", " ": "pause", s: "strict", S: "strict" };
     if (map[k]) { ev.preventDefault(); this.act(map[k]); }
@@ -419,8 +496,9 @@ const ui = {
         // trainer gone: keep the clock but don't send; it reconnects by itself
         e.live.messages = ["trainer not connected"];
       } else e.tick();
+      this.saveSnapshot();
     }
-    this.updatePower(); this.updateStep(); graph.draw();
+    this.updatePower(); this.updateStep(); graph.draw(); pip.update();
   },
   updatePower() {
     const e = app.engine, L = e ? e.live : null, d = app.dev;
@@ -480,6 +558,93 @@ const ui = {
     $("#stepFill").style.width = (frac * 100).toFixed(1) + "%"; $("#stepFill").style.background = color; $("#step").title = tip;
   },
   note(t) { alert(t); },
+};
+
+// ====================================================================== PiP (Document Picture-in-Picture)
+// One row over a video: - + | zone-coloured watts, bpm, rpm | pause/resume, next step. Step progress is a faded
+// fill across the whole PiP (default) or a thicker bar. Close it with a double-click, the x shown on hover, the
+// P key or the browser's own buttons; closing never stops the ride.
+const PIP_CSS = `
+* { box-sizing: border-box; } html, body { margin: 0; height: 100%; background: #17181b; color: #e8e8ea; overflow: hidden;
+  font: 13px/1.2 "Segoe UI", system-ui, -apple-system, sans-serif; user-select: none; }
+#fill { position: absolute; inset: 0 auto 0 0; width: 0; opacity: .19; transition: width .25s linear; }
+#row { position: relative; display: flex; align-items: center; justify-content: center; gap: 5px; padding: 5px 8px; height: calc(100% - var(--bar, 0px)); }
+.grp { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.btns { display: flex; gap: 5px; }
+button { width: 28px; height: 28px; padding: 0; font: 15px/1 inherit; color: #c4c6cc; background: #17181b99; border: 1px solid #3a3e46; border-radius: 6px; cursor: pointer; }
+button:hover { background: #2a2d33; }
+.t { font-size: 11px; color: #a3a6ad; font-variant-numeric: tabular-nums; min-height: 13px; }
+#mid { display: flex; align-items: center; gap: 8px; padding: 0 8px; }
+#w { font-size: 34px; font-weight: 500; line-height: 38px; font-variant-numeric: tabular-nums; }
+#w small { font-size: 13px; margin-left: 1px; }
+#sec { font-size: 11px; line-height: 1.3; color: #8d9098; font-variant-numeric: tabular-nums; }
+#bar { display: none; position: relative; height: 16px; background: #2a2d33; }
+#barFill { position: absolute; inset: 0 auto 0 0; width: 0; }
+#barText { position: absolute; inset: 0; display: flex; justify-content: space-between; align-items: center; padding: 0 7px; font-size: 11px; font-variant-numeric: tabular-nums; }
+body.bar { --bar: 16px; } body.bar #bar { display: block; } body.bar #fill, body.bar .t { display: none; }
+#x { position: absolute; top: 3px; right: 3px; width: 18px; height: 18px; font-size: 13px; border-radius: 9px; background: #17181b; color: #a3a6ad; opacity: 0; }
+body:hover #x { opacity: 1; }`;
+const PIP_HTML = `<div id="fill"></div>
+<div id="row">
+  <div class="grp"><div class="btns"><button data-a="minus" title="Easier">&minus;</button><button data-a="plus" title="Harder">+</button></div><span class="t" id="el"></span></div>
+  <div id="mid"><div id="w">--<small>W</small></div><div id="sec">-- bpm<br>-- rpm</div></div>
+  <div class="grp"><div class="btns"><button data-a="pause" id="pp" title="Pause">&#10074;&#10074;</button><button data-a="next" title="Next step">&#9654;&#10073;</button></div><span class="t" id="lf"></span></div>
+</div>
+<div id="bar"><div id="barFill"></div><div id="barText"><span id="bEl"></span><span id="bLf"></span></div></div>
+<button id="x" title="Back to the full window">&times;</button>`;
+const pip = {
+  win: null,
+  size() { return app.data.settings.pip_style === "bar" ? [300, 70] : [300, 60]; },
+  async toggle() {
+    if (this.win) { this.win.close(); return; }
+    if (!window.documentPictureInPicture) return ui.note("PiP needs Chrome or Edge 116 or newer on a computer.");
+    const [width, height] = this.size();
+    let w;
+    try { w = await documentPictureInPicture.requestWindow({ width, height }); }
+    catch (e) { return ui.note("Couldn't open the PiP: " + e.message); }
+    this.win = w;
+    const d = w.document;
+    d.title = "Simple Trainer";
+    const st = d.createElement("style"); st.textContent = PIP_CSS; d.head.appendChild(st);
+    d.body.innerHTML = PIP_HTML;
+    d.querySelectorAll("button[data-a]").forEach(b => b.onclick = () => ui.act(b.dataset.a));
+    d.getElementById("x").onclick = () => w.close();
+    d.body.addEventListener("dblclick", ev => { if (!ev.target.closest("button")) w.close(); });
+    d.addEventListener("keydown", ev => ui.key(ev));
+    w.addEventListener("pagehide", () => { if (this.win === w) this.win = null; $("#pipBtn").classList.remove("on"); });
+    $("#pipBtn").classList.add("on");
+    this.restyle(); this.update();
+  },
+  restyle() {
+    if (!this.win) return;
+    this.win.document.body.classList.toggle("bar", app.data.settings.pip_style === "bar");
+    const [width, height] = this.size();
+    try { this.win.resizeTo(width, height + (this.win.outerHeight - this.win.innerHeight)); } catch { }
+  },
+  update() {
+    if (!this.win || !app.user) return;
+    const d = this.win.document, $p = id => d.getElementById(id), u = app.user, e = app.engine, live = e && !e.finished;
+    const watts = $("#pw").textContent, num = parseFloat(watts);
+    const z = isNaN(num) ? null : zoneOf(num, u.ftp, u.zones), col = z != null ? ZONE_COLORS[z] : "#e8e8ea";
+    const w = $p("w"); w.firstChild.nodeValue = watts; w.style.color = col;
+    $p("sec").innerHTML = `${esc($("#hr").textContent)} bpm<br>${esc($("#cad").textContent)} rpm`;
+    const p = e ? e.player : null;
+    let el = "", lf = "", frac = 0, fill = "transparent";
+    if (live && !p) el = mmss(e.rideT);
+    const pl = p || (app.workout && !live ? new Player(app.workout, u) : null);
+    if (pl && !pl.finished && pl.step) {
+      const s = pl.step, ww = pl.watts(s), zt = ww ? zoneOf(ww[0], u.ftp, u.zones) : null;
+      fill = zt != null ? ZONE_COLORS[zt] : "#8d9098";
+      el = live ? mmss(pl.inStep) : "";
+      if (s.seconds) { lf = mmss(pl.left); frac = Math.min(1, pl.inStep / s.seconds); }
+    }
+    $p("el").textContent = $p("bEl").textContent = el;
+    $p("lf").textContent = $p("bLf").textContent = lf;
+    $p("fill").style.width = $p("barFill").style.width = (frac * 100).toFixed(1) + "%";
+    $p("fill").style.background = $p("barFill").style.background = fill;
+    const paused = !!(e && e.paused), pp = $p("pp");
+    pp.innerHTML = paused ? "&#9654;" : "&#10074;&#10074;"; pp.title = paused ? "Resume" : "Pause";
+  },
 };
 
 function download(name, data, type) {

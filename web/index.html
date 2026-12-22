@@ -143,9 +143,12 @@ kbd { background: #111; border: 1px solid var(--line); border-radius: 4px; paddi
       <button id="prev" title="previous step  (PgUp)">◀ Step</button><button id="next" title="next step  (PgDown)">Step ▶</button>
       <button id="pause" title="pause  (Space)">Pause</button>
       <span class="sep"></span>
+      <button id="pipBtn" title="small window that stays on top of a video  (P)">PiP</button>
+      <label class="note">progress <select id="pipStyle"><option value="whole">whole PiP</option><option value="bar">bar</option></select></label>
+      <span class="sep"></span>
       <label class="note"><input type="checkbox" id="showTr"> trainer power on graph</label>
       <span class="grow"></span>
-      <span class="note">Keys: <kbd>+</kbd><kbd>-</kbd> <kbd>[</kbd><kbd>]</kbd> <kbd>W</kbd> <kbd>PgUp</kbd><kbd>PgDn</kbd> <kbd>Space</kbd> <kbd>S</kbd></span>
+      <span class="note">Keys: <kbd>+</kbd><kbd>-</kbd> <kbd>[</kbd><kbd>]</kbd> <kbd>W</kbd> <kbd>PgUp</kbd><kbd>PgDn</kbd> <kbd>Space</kbd> <kbd>S</kbd> <kbd>P</kbd></span>
     </div>
   </div>
   <div id="status" title="Devices">
@@ -185,6 +188,9 @@ kbd { background: #111; border: 1px solid var(--line); border-radius: 4px; paddi
     <label>Slope step (%)</label><input id="fStepSlope" type="number" min="0.1" max="5" step="0.1">
     <label>Free ride resistance (%)</label><input id="fFree" type="number" min="0" max="100">
     <label>Zones (upper % FTP)</label><input id="fZones" placeholder="55, 75, 90, 105, 120, 150">
+    <label>Low cadence in ERG</label><span><input id="fLcOn" type="checkbox"> <span class="note">fixed resistance below</span>
+      <input id="fLcRpm" type="number" min="20" max="90" style="width:60px"> rpm for <input id="fLcS" type="number" min="1" max="15" style="width:50px"> s:
+      <input id="fLcRes" type="number" min="0" max="60" style="width:55px"> %</span>
   </div>
   <div class="row"><span class="bad" id="riderErr"></span><button id="riderDel" class="hidden">Delete rider</button><button id="riderCancel">Cancel</button><button id="riderOk" class="primary">Save</button></div>
 </dialog>
@@ -195,6 +201,14 @@ kbd { background: #111; border: 1px solid var(--line); border-radius: 4px; paddi
   <div class="row"><button id="fdKeep">Keep riding</button><button id="fdDiscard">Discard ride</button><button id="fdSave" class="primary">Save ride</button></div>
 </dialog>
 
+<dialog id="resumeDlg">
+  <b style="font-size:16px">Resume ride</b>
+  <p id="resumeText"></p>
+  <p class="note">Where do you want to resume? It all goes into the same recording.</p>
+  <div class="row"><button id="rsDiscard">Discard ride</button><button id="rsLater">Not now</button><span style="flex:1"></span>
+    <button id="rsStart" data-w="start">Start over</button><button id="rsStep" data-w="step">Start of that step</button>
+    <button id="rsStopped" data-w="stopped" class="primary">Where it stopped</button></div>
+</dialog>
 <dialog id="summary">
   <b style="font-size:16px">Ride finished</b>
   <pre id="sumText"></pre>

@@ -18,12 +18,14 @@ from PySide6.QtWidgets import (QProgressBar, QButtonGroup, QCheckBox, QFileDialo
 from qasync import asyncSlot
 
 from .. import profiles as PR
+from .. import resume
 from ..engine import ERG, FREERIDE, SLOPE, RideEngine
 from ..stats import ZONE_COLORS, ZONE_NAMES, zone_of
 from ..workout import Player, parse_fit
 from . import devices as DV
 from .dialogs import SettingsDialog
 from .devwindow import DevicesWindow
+from .pip import PipWindow
 
 log = logging.getLogger("simpletrainer")
 
@@ -176,6 +178,8 @@ class MainWindow(QMainWindow):
         self._connecting = False
         self._closing = False
         self._devwin = None
+        self.pip: PipWindow | None = None
+        self._resume = None       # (snapshot, where) chosen at start: "Resume ride" uses it
         self.on_quit = None       # set by app.py: ends the asyncio loop (app.quit() alone doesn't)
         self.setWindowTitle(f"Simple Trainer - {user.name}" + ("  (demo)" if demo else ""))
         self.resize(1280, 820)
@@ -185,6 +189,7 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self._tick)
         self.timer.start(250)
         QTimer.singleShot(100, self._connect_all)
+        QTimer.singleShot(400, self._check_resume)
 
     # ================================================================== layout
     def _build(self):
@@ -252,6 +257,7 @@ class MainWindow(QMainWindow):
         tiles.setColumnStretch(2, 1)
         v.addLayout(tiles)
         self._pw = deque()           # (time, pedal W) for the 5 s average on screen
+        self._avg_now = None
 
         self.l_info = QLabel("")
         self.l_info.setObjectName("infoLine")
@@ -314,7 +320,7 @@ class MainWindow(QMainWindow):
         self.b_start.clicked.connect(self._start_or_finish)
         bar.addWidget(self.b_start)
         for text, act in (("|<< Prev", "prev_step"), ("Pause", "pause"), (">>| Next", "next_step"),
-                          ("-", "minus"), ("+", "plus")):
+                          ("-", "minus"), ("+", "plus"), ("PiP", "pip")):
             b = QPushButton(text)
             b.clicked.connect(lambda _=False, a=act: self.do(a))
             if act == "pause":
@@ -548,10 +554,19 @@ class MainWindow(QMainWindow):
         key = None
         if self.devs.pedals is not None and not self.demo:   # demo rides don't touch the real match
             key = self.user.pm_key(self.devs.trainer_cfg(), self.user["pedals"])
+        if self._resume is None:
+            self._save_stale_snapshot()           # an interrupted ride nobody resumed: keep it
         self.engine = RideEngine(self.user, self.settings, self.devs.trainer, self.devs.pedals,
                                  self.devs.hrm, workout=self.workout, mode=self.mode,
                                  manual_target=float(self.sp_target.value()), data_dir=PR.DATA,
                                  pm_key=key)
+        self.engine.snapshot_path = resume.path(PR.DATA)
+        if self._resume:
+            snap, where = self._resume
+            self._resume = None
+            self.engine.restore(snap, where)
+            log.info("ride resumed (%s)", where)
+        self._finished_engine = None
         self._profile_key = None
         self.b_start.setText("Finish ride")
         if self.hotkeys:
@@ -590,7 +605,134 @@ class MainWindow(QMainWindow):
         log.info("ride discarded")
         notice(self, "Ride discarded", "The ride was stopped and nothing was saved.")
 
+    # ================================================================== resume after a crash
+    def _check_resume(self):
+        snap = resume.load(PR.DATA)
+        if not snap or snap.get("user") != self.user.name:
+            return                                 # another rider's: offered when they ride
+        if resume.age_s(snap) > resume.MAX_AGE_S:
+            self._save_stale_snapshot(snap, tell=True)
+            return
+        w = resume.workout_of(snap)
+        from datetime import datetime
+        started = datetime.fromtimestamp(snap.get("start_unix") or snap["saved_at"]).strftime("%H:%M")
+        ago = max(1, round(resume.age_s(snap) / 60))
+        ride = f"{mmss(snap.get('ride_t'))} into the ride"
+        if w and snap.get("player"):
+            s = snap["player"]
+            step = w.steps[min(s["index"], len(w.steps) - 1)]
+            where = ("the workout was done" if s["finished"] else
+                     f"step {s['index'] + 1}/{len(w.steps)} \"{step.name}\""
+                     + (f", {mmss(max(0, step.seconds - s['in_step']))} left" if step.seconds else ""))
+            text = f"Your ride \"{w.name}\" from {started} stopped {ago} min ago, {ride}, at {where}."
+        else:
+            text = f"Your {snap.get('mode', 'ERG')} ride from {started} stopped {ago} min ago, {ride}."
+        box = QMessageBox(self)
+        box.setWindowTitle("Resume ride")
+        box.setIcon(QMessageBox.Question)
+        box.setText(text)
+        box.setInformativeText("Where do you want to resume? It all goes into the same recording.")
+        opts = []
+        if w:
+            opts = [("Where it stopped", "stopped"), ("Start of that step", "step"), ("Start over", "start")]
+        else:
+            opts = [("Continue ride", "stopped")]
+        buttons = {}
+        for i, (label, where) in enumerate(opts):
+            b = box.addButton(label, QMessageBox.AcceptRole)
+            buttons[b] = where
+            if i == 0:
+                box.setDefaultButton(b)
+        b_discard = box.addButton("Discard ride", QMessageBox.DestructiveRole)
+        b_later = box.addButton("Not now", QMessageBox.RejectRole)
+        box.setEscapeButton(b_later)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is b_discard:
+            if QMessageBox.question(self, "Discard ride", "Delete the interrupted ride? "
+                                    "This can't be undone.") == QMessageBox.Yes:
+                resume.discard(snap)
+                resume.clear(PR.DATA)
+                log.info("interrupted ride discarded")
+            return
+        if clicked not in buttons:
+            return                                  # asked again at the next start (within 1 h)
+        self.workout = w
+        self._profile_key = None
+        mode = snap.get("mode", ERG)
+        for b in self.modes.buttons():
+            b.setChecked(b.text() == mode)
+        self.mode = mode
+        if not w and snap.get("manual_target"):
+            self.sp_target.blockSignals(True)
+            self.sp_target.setValue(int(snap["manual_target"]))
+            self.sp_target.blockSignals(False)
+        self._resume = (snap, buttons[clicked])
+        self.b_start.setText("Resume ride")
+
+    def _save_stale_snapshot(self, snap=None, tell=False):
+        snap = snap or resume.load(PR.DATA)
+        if not snap:
+            return
+        try:
+            fit = resume.salvage(snap)
+        except Exception:
+            log.exception("saving an interrupted ride")
+            fit = None
+        resume.clear(PR.DATA)
+        if tell and fit:
+            notice(self, "Interrupted ride saved", "A ride that stopped unexpectedly more than an hour "
+                   f"ago was saved as it was:\n{fit}")
+
+    # ================================================================== PiP
+    def toggle_pip(self):
+        if self.pip is not None:
+            self.pip.close()
+            return
+        self.pip = PipWindow(self)
+        self.pip.closed.connect(self._pip_closed)
+        self._update_pip()
+        self.pip.show()
+        self.pip.raise_()
+        self.pip.activateWindow()
+        self.showMinimized()
+
+    def _pip_closed(self):
+        self.pip = None
+        if not self._closing:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _update_pip(self):
+        if self.pip is None:
+            return
+        e = self.engine
+        if e:
+            L = e.live
+            watts, hr, cad, paused = self._avg_now, L.hr, L.cadence, e.paused
+            p = e.player
+            elapsed = e.ride_t if not p else (None if p.finished else p.in_step)
+        else:
+            _p, _t, cad, hr = self._live_without_engine()
+            watts, paused, elapsed = self._avg_now, False, None
+            p = Player(self.workout, self.user["ftp"], self.user.zone_watts) if self.workout else None
+        z = zone_of(watts, self.user["ftp"], self.user["zones"])
+        left = frac = fill = None
+        if p and not p.finished and p.step:
+            ww = p.watts()
+            zt = zone_of(ww[0] if ww else None, p.ftp, self.user["zones"])
+            fill = ZONE_COLORS[zt] if zt is not None else "#8d9098"
+            if p.step.seconds:
+                left = p.left
+                frac = 1 - (p.left or 0) / p.step.seconds
+        self.pip.refresh(watts, ZONE_COLORS[z] if z is not None else None, hr, cad, elapsed, left,
+                         frac, fill, paused)
+
     def do(self, action: str):
+        if action == "pip":
+            self.toggle_pip()
+            return
         e = self.engine
         if action == "pause":
             if e:
@@ -627,6 +769,7 @@ class MainWindow(QMainWindow):
         if e:
             e.tick()
         self._update_numbers()
+        self._update_pip()
         self._update_header()
         self._update_graph()
         self._status()
@@ -679,7 +822,7 @@ class MainWindow(QMainWindow):
         e = self.engine
         if e is None:
             p, t, cad, hr = self._live_without_engine()
-            avg = self._avg5(p)
+            avg = self._avg_now = self._avg5(p)
             tgt = (f"<span style='color:{GREY}'>Target</span> {self.sp_target.value()} W"
                    if not self.workout and self.mode == ERG else
                    f"<span style='color:{GREY}'>press Start ride</span>")
@@ -694,7 +837,7 @@ class MainWindow(QMainWindow):
                                   if self.workout else None, False)
             return
         L = e.live
-        avg = self._avg5(L.pedals)
+        avg = self._avg_now = self._avg5(L.pedals if L.pedals is not None else L.trainer)
         state = None if L.in_window is None else ("ok" if L.in_window else "out")
         if e.mode == SLOPE:
             tgt = f"<span style='color:{GREY}'>Slope</span> {e.grade:+.1f} %"
@@ -855,8 +998,11 @@ class MainWindow(QMainWindow):
     # ================================================================== misc
     def _settings(self):
         remotes = self.hotkeys.list_keyboards() if self.hotkeys else []
-        if SettingsDialog(self.settings, remotes, self).exec() and self.hotkeys:
-            self.hotkeys.configure(self.settings)
+        if SettingsDialog(self.settings, remotes, self).exec():
+            if self.hotkeys:
+                self.hotkeys.configure(self.settings)
+            if self.pip is not None:
+                self.pip.set_style(self.settings["pip"]["style"])
 
     def _open_recordings(self):
         from PySide6.QtCore import QUrl
@@ -876,6 +1022,8 @@ class MainWindow(QMainWindow):
             self._discard_on_quit = choice == "discard"
         ev.ignore()
         self._closing = True
+        if self.pip is not None:
+            self.pip.close()
         if self._devwin is not None:
             self._devwin.close()
         # last resort: whatever hangs while saving / disconnecting, quit after 20 s

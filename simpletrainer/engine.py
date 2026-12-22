@@ -10,17 +10,21 @@ from __future__ import annotations
 import asyncio
 import csv
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from .control import FREE, Config, LooseErg
+from . import resume
 from .fitwrite import write_activity
 from .stats import NormalizedPower
 from .workout import Player, Workout
 
 ERG, SLOPE, FREERIDE = "ERG", "SLOPE", "FREE RIDE"
 RESEND = 2.0
+LOWCAD_BACK_RPM = 5      # cadence must be this much above the limit ...
+LOWCAD_BACK_S = 2.0      # ... for this long before ramping back
+LOWCAD_RAMP_S = 10.0     # ramp from fixed resistance back to the target
 
 
 class Sender:
@@ -150,11 +154,19 @@ class RideEngine:
         self.csv_path = self.fit_path = None
         self._csv = self._csv_w = None
         self.finished = False
+        self.snapshot_path: Path | None = None   # set by the window: resume after a crash
+        self._lc_state = None                    # None / "low" / "ramp"
+        self._lc_below = self._lc_ok = None
+        self._lc_ramp = (0.0, 0.0)               # (start time, start W)
         self.sender.send_once("cfg", (user["weight_kg"], user["bike_kg"]))   # for slope mode
 
     # ------------------------------------------------------------------ recording files
     def _open_csv(self):
         if self._csv or not self._data_dir:
+            return
+        if self.csv_path:                        # resumed ride: carry on in the same file
+            self._csv = self.csv_path.open("a", newline="", encoding="utf-8")
+            self._csv_w = csv.writer(self._csv)
             return
         folder = self.user.recordings(self._data_dir)
         stamp = datetime.fromtimestamp(self.start_unix).strftime("%Y%m%d_%H%M%S")
@@ -166,7 +178,7 @@ class RideEngine:
         self._csv_w = csv.writer(self._csv)
         self._csv_w.writerow(["time", "ride_s", "mode", "control", "step", "target_w", "pedals_w",
                               "trainer_w", "cadence", "hr", "speed_kmh", "distance_m", "offset_w",
-                              "resistance_pct", "grade_pct", "intensity_pct"])
+                              "resistance_pct", "grade_pct", "intensity_pct", "graph_x"])
 
     # ------------------------------------------------------------------ targets
     def _current_target(self):
@@ -229,7 +241,19 @@ class RideEngine:
             self._lap(now)
 
         kind = self._apply_target(now)
-        if kind == "erg":
+        low = self._low_cadence(now, cad, t_w) if kind == "erg" else None
+        if kind != "erg":
+            self._lc_state = self._lc_below = None
+        if low:
+            self._send(*low, now)
+            self.ctl._last_t = None              # no learning, no big dt when control comes back
+            lc = self.user["low_cadence"]
+            L.control = "LOW CADENCE" if self._lc_state == "low" else "RAMP UP"
+            L.target, L.window, L.in_window = self.ctl.target, self.ctl.window, None
+            L.messages.append(f"cadence under {lc['rpm']} rpm: fixed {lc['resistance']:.0f} % "
+                              f"until you're back above {lc['rpm'] + LOWCAD_BACK_RPM} rpm"
+                              if self._lc_state == "low" else "cadence back: ramping up to the target")
+        elif kind == "erg":
             cmd = self.ctl.update(now, p_w, t_w, cad, pedals_ok=pedals_ok or pm is None,
                                   speed_kmh=tr.speed_kmh)
             if pm is None:                       # no pedals at all: plain ERG on the trainer
@@ -258,6 +282,43 @@ class RideEngine:
         if self.ride_t - self._last_rec >= 1.0:
             self._last_rec = self.ride_t
             self._record(p_w, t_w, cad, hr)
+
+    def _low_cadence(self, now, cad, t_w):
+        """ERG "spiral of death": cadence under the limit for a few seconds -> fixed resistance;
+        when the cadence is back, ramp the trainer up to the target. -> command or None."""
+        lc = self.user["low_cadence"]
+        if not lc.get("enabled", True):
+            self._lc_state = self._lc_below = None
+            return None
+        rpm = float(lc["rpm"])
+        if self._lc_state is None:
+            if cad is not None and cad < rpm:
+                self._lc_below = self._lc_below if self._lc_below is not None else now
+                if now - self._lc_below >= float(lc["seconds"]):
+                    self._lc_state, self._lc_ok = "low", None
+            else:
+                self._lc_below = None
+            if self._lc_state is None:
+                return None
+        if self._lc_state == "low":
+            if cad is not None and cad >= rpm + LOWCAD_BACK_RPM:
+                self._lc_ok = self._lc_ok if self._lc_ok is not None else now
+                if now - self._lc_ok >= LOWCAD_BACK_S:
+                    self._lc_state = "ramp"
+                    self._lc_ramp = (now, float(t_w) if t_w else 0.0)
+            else:
+                self._lc_ok = None
+            if self._lc_state == "low":
+                return ("res", float(lc["resistance"]))
+        t0, w0 = self._lc_ramp                    # ramp
+        if cad is not None and cad < rpm:         # dropped again: count the seconds afresh
+            self._lc_state, self._lc_below = None, now
+        f = (now - t0) / LOWCAD_RAMP_S
+        goal = (self.ctl.target or 0.0) - self.ctl.offset
+        if f >= 1.0 or goal <= w0:
+            self._lc_state = None
+            return None
+        return ("erg", w0 + (goal - w0) * f)
 
     def _file_window_active(self):
         return bool(self.player and self.window_from_file and not self.strict and
@@ -300,8 +361,10 @@ class RideEngine:
                                   cad, hr, round(self.tr.speed_kmh or 0, 1), round(self.distance),
                                   round(self.ctl.offset, 1), round(self.ctl.resistance, 1),
                                   self.grade if self.mode == SLOPE else "",
-                                  round(self.player.intensity * 100) if self.player else ""])
+                                  round(self.player.intensity * 100) if self.player else "",
+                                  round(self.history[-1].x, 1)])
             self._csv.flush()
+        self._save_snapshot()
 
     def _lap(self, now=None):
         unix = self.wall()
@@ -315,6 +378,72 @@ class RideEngine:
         self._np_lap = NormalizedPower()
         self.live.np_lap = None
         self._lap_step = self.player.index if self.player and not self.player.finished else None
+        self._save_snapshot()
+
+    # ------------------------------------------------------------------ resume after a crash
+    def snapshot(self) -> dict:
+        p = self.player
+        lap_int = None
+        if p and self._lap_step is not None:
+            lap_int = p.w.steps[self._lap_step].intensity
+        return {"version": 1, "saved_at": self.wall(), "user": self.user.name,
+                "workout": asdict(p.w) if p else None,
+                "player": {"index": p.index, "in_step": p.in_step, "intensity": p.intensity,
+                           "finished": p.finished} if p else None,
+                "mode": self.mode, "manual_target": self.manual_target, "grade": self.grade,
+                "strict": self.strict, "window_from_file": self.window_from_file,
+                "own_window": list(self._own_window), "ride_t": self.ride_t,
+                "distance": self.distance, "start_unix": self.start_unix, "laps": self._laps,
+                "lap_start": self._lap_start, "lap_step": self._lap_step, "lap_intensity": lap_int,
+                "csv": str(self.csv_path) if self.csv_path else None}
+
+    def _save_snapshot(self):
+        if self.snapshot_path and self.csv_path and not self.finished:
+            try:
+                resume.save(self.snapshot_path, self.snapshot())
+            except OSError:
+                pass
+
+    def restore(self, snap: dict, where: str = "stopped"):
+        """Carry on an interrupted ride. where: "stopped" (where it was), "step" (start of that
+        step) or "start" (the workout from the beginning). Same recording either way."""
+        p, s = self.player, snap.get("player")
+        if p and s:
+            p.intensity = s.get("intensity", 1.0)
+            if where == "start":
+                p.index, p.in_step, p.finished = 0, 0.0, False
+            else:
+                p.index, p.finished = int(s["index"]), bool(s["finished"])
+                p.in_step = 0.0 if where == "step" else float(s["in_step"])
+        self.mode = snap.get("mode", self.mode)
+        self.manual_target = snap.get("manual_target", self.manual_target)
+        self.grade = snap.get("grade", 0.0)
+        self.strict = snap.get("strict", False)
+        self.window_from_file = snap.get("window_from_file", self.window_from_file)
+        ow = snap.get("own_window")
+        if ow:
+            self._own_window = tuple(ow)
+            self.ctl.cfg.window_w, self.ctl.cfg.window_pct = self._own_window
+        rows = resume.rows_from_csv(snap["csv"]) if snap.get("csv") else []
+        self.start_unix = snap.get("start_unix") or self.start_unix
+        self.ride_t = max(float(snap.get("ride_t") or 0), rows[-1]["ride_s"] if rows else 0)
+        self.distance = max(float(snap.get("distance") or 0),
+                            (rows[-1]["distance"] or 0) if rows else 0)
+        self._laps = resume.laps_of(snap, rows)
+        self._lap_start = self._lap_step = None
+        for r in rows:
+            w = r["power"] if r["power"] is not None else r["trainer_power"]
+            self._np_ride.add(w)
+            self.history.append(Sample(r["ride_s"], r["x"], r["power"], r["trainer_power"],
+                                       r["hr"], r["cadence"], r["target"]))
+        self.live.np_ride = self._np_ride.value
+        self._samples = [{k: r[k] for k in ("t", "power", "trainer_power", "target", "hr",
+                                            "cadence", "speed", "distance")} for r in rows]
+        if snap.get("csv"):
+            self.csv_path = Path(snap["csv"])
+            self.fit_path = self.csv_path.with_suffix(".fit")
+        self._last_rec = self.ride_t
+        self._step_key = None
 
     # ------------------------------------------------------------------ actions
     def plus(self, sign: int = 1):
@@ -396,6 +525,8 @@ class RideEngine:
             except OSError:
                 pass
         self.csv_path = self.fit_path = None
+        if self.snapshot_path:
+            resume.clear(self.snapshot_path)
 
     async def finish(self) -> dict:
         """Stop: cool-down resistance, save FIT + power match. Returns a summary."""
@@ -414,6 +545,8 @@ class RideEngine:
         if self._samples and self.fit_path:
             write_activity(self.fit_path, self._samples, self._laps, self.start_unix,
                            timer_s=self.ride_t)
+        if self.snapshot_path:
+            resume.clear(self.snapshot_path)
         if self.pm_key and self.pm is not None:
             self.user.set_power_match(self.pm_key, self.ctl.model.a, self.ctl.model.b)
         u = self.user

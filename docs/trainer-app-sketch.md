@@ -221,3 +221,17 @@ All design questions are settled; next step is build step 1 (loose-ERG prototype
 4. GUI window: big numbers, whole-workout graph, controls.
 5. FIT recording (both powers, cadence, HR, laps).
 6. Slope mode and free ride; global hotkeys and dedicated keyboard.
+
+## 11. Added after the first build (decided)
+
+- **Resume after a crash:** a snapshot every second (`data/resume.json`; in the browser,
+  localStorage), deleted by a normal finish or discard. At start, the same rider gets a question
+  if it is at most 1 h old: where it stopped / start of that step / start over / discard (not now
+  = ask again). Same recording, one FIT. Older: saved as it was.
+- **Low cadence in ERG ("spiral of death"):** below 50 rpm for 3 s -> fixed resistance (10 %);
+  above 55 rpm for 2 s -> 10 s ramp back to the target. Per rider.
+- **PiP:** always-on-top, frameless, draggable, opened only by its button or `P`. One row:
+  `-` `+` | zone-coloured watts, small bpm and rpm | pause/resume, next step. Step progress: faded
+  zone fill across the whole PiP (default; elapsed under `-` `+`, left under the right buttons) or
+  a thicker bar with the times inside. Close: double-click, hover `×`, `P`. Web: Document
+  Picture-in-Picture.

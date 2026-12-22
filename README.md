@@ -166,8 +166,19 @@ recordings, log), so the folder can be moved as a whole.
 - **Workouts:** *Ride > Load FIT workout* (exported from TrainingPeaks or Garmin Connect).
   Without a workout it rides manual ERG at the *Manual target*.
 - **Modes:** ERG (loose ERG with power match), SLOPE (+/- changes grade), FREE RIDE.
+- **Low cadence in ERG:** below 50 rpm for 3 s the trainer switches to a fixed, easy
+  resistance (10 %), so ERG can't lock you into the "spiral of death". When you're back above
+  55 rpm for 2 s it ramps up to the target over 10 s. Per rider (on/off, rpm, seconds,
+  resistance) in the rider settings.
+- **PiP:** the *PiP* button (or `P`) opens a small window that stays on top of everything, for
+  riding with a video in front: watts coloured by power zone, heart rate and cadence, `-`/`+`,
+  pause/resume and next step. The step's progress fills the whole PiP with a faded zone colour,
+  with elapsed time under `-`/`+` and time left under the right buttons; *Settings → PiP step
+  progress* switches to a bar along the bottom with the times inside. Drag it anywhere. Back to
+  the full window: double-click it, the `×` that shows while the mouse is over it, or `P`. The
+  ride keeps going either way.
 - **Keys:** `+`/`-` (target, workout intensity, or slope), `[`/`]` window, `W` % or W,
-  `PgDown`/`PgUp` next/previous step, `Space` pause, `S` strict ERG. Change them in
+  `PgDown`/`PgUp` next/previous step, `Space` pause, `S` strict ERG, `P` PiP. Change them in
   *Ride > Settings*.
 - **Global keys:** during a ride, `Ctrl+Alt+<key>` works from any window. If you choose a
   *dedicated remote keyboard* in Settings, that keyboard's plain keys work from any window and
@@ -175,6 +186,11 @@ recordings, log), so the folder can be moved as a whole.
   front, so use keys that do nothing there (e.g. the numpad, PgUp/PgDown, F-keys).
 - **Finish:** *Save ride*, *Discard ride* (nothing saved, power match unchanged) or *Keep
   riding*. Quitting during a ride asks the same.
+- **Resume after a crash:** if the app or the computer stops during a ride, the next start (as
+  the same rider, within 1 hour) asks where to carry on: *Where it stopped*, *Start of that
+  step*, *Start over* or *Discard ride*. *Not now* asks again next time. Press *Resume ride* once
+  the trainer is connected; the ride goes on in the same recording, so you get one FIT. A ride
+  that stopped more than an hour ago is saved as it was.
 - **Recording:** each ride saves a `.fit` (pedal power as power, trainer power and target as
   extra fields, cadence, heart rate, laps per step) and a `.csv` in
   `data\recordings\<rider>`. The learned power match is saved per rider, trainer and pedals.
@@ -209,6 +225,10 @@ Bluetooth). Bluetooth only, no ANT+.
 - **Riders and settings** stay in that browser (per address). Rides are downloaded, not stored.
 - **Devices:** pick each one once with *Search*; after that Chrome reconnects them by itself
   when they are heard. Keys work while the tab is in front.
+- **PiP, low cadence and resume** work as in the desktop app. The PiP uses Chrome's Document
+  Picture-in-Picture (Chrome or Edge 116 or newer on a computer), which adds its own close and
+  back-to-tab buttons. The resume snapshot is kept in the browser; a ride older than an hour is
+  downloaded as it was.
 
 ## Troubleshooting
 

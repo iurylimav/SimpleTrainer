@@ -48,6 +48,7 @@ DEFAULT_KEYS = {               # action -> list of key names (Qt names / Windows
     "prev_step": ["PgUp", "Prior"],
     "pause": ["Space"],
     "strict": ["S"],
+    "pip": ["P"],
 }
 
 APP_DEFAULTS = {
@@ -59,6 +60,7 @@ APP_DEFAULTS = {
     "global_hotkeys": True,
     "graph": {"show_trainer": False, "show_cadence": False},
     "crr": 0.004,                                   # slope mode rolling resistance
+    "pip": {"style": "whole", "pos": None},        # PiP progress: "whole" window fill or "bar"
 }
 
 USER_DEFAULTS = {
@@ -74,6 +76,8 @@ USER_DEFAULTS = {
     "window": {"mode": "pct", "pct": 10.0, "w": 15.0, "from_file": True},
     "steps": {"target_w": 5, "intensity_pct": 1, "slope_pct": 0.5},
     "free_ride_resistance": 20.0,
+    # ERG "spiral of death": under rpm for seconds -> fixed resistance, ramp back when cadence returns
+    "low_cadence": {"enabled": True, "rpm": 50, "seconds": 3, "resistance": 10.0},
     "recordings_dir": None,
     "last_ride": None,
 }
@@ -113,6 +117,8 @@ class Settings:
         self.dir = Path(data_dir or DATA)
         self.path = self.dir / "settings.json"
         self.data = _merge(APP_DEFAULTS, _read(self.path))
+        for act, keys in DEFAULT_KEYS.items():          # actions added in newer versions
+            self.data["keys"].setdefault(act, list(keys))
 
     def save(self):
         _write(self.path, self.data)
