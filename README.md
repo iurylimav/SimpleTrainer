@@ -181,7 +181,7 @@ recordings, log), so the folder can be moved as a whole.
 
 ## Mac app (`SimpleTrainer.app`)
 
-GitHub builds it: every push to `main` runs *Build Mac app* (`.github/workflows/build-mac.yml`)
+GitHub builds it: every push to `main` runs *Build* (`.github/workflows/build.yml`)
 on GitHub's Mac machines, for Apple Silicon and Intel. Download the zip from the run's
 *Artifacts* (Actions tab), or from a Release after pushing a tag such as `v0.2`. On a Mac you
 can also build it yourself with `./packaging/build-mac.sh` (needs Python 3.12).

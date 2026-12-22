@@ -1,0 +1,108 @@
+# Builds Simple Trainer on GitHub: Windows, Mac (Apple Silicon and Intel) and the web file.
+# Download from the run's page (Actions tab -> the run -> Artifacts). Pushing a tag such as
+# v0.2.0 also publishes a Release with all of them.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # only used by the release job, on a v* tag
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python tests/test_app.py
+          python tests/test_loose_erg.py
+          python tests/test_offline.py
+      - name: Build
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --name SimpleTrainer `
+            --distpath dist --workpath build/pyi --paths . `
+            --collect-submodules bleak --collect-submodules winrt --collect-all libusb_package `
+            --collect-submodules openant --collect-submodules simpletrainer --collect-submodules trainercal `
+            --hidden-import qasync --exclude-module tkinter --exclude-module matplotlib `
+            packaging/simpletrainer_app.py
+          New-Item -ItemType Directory -Force dist/SimpleTrainer/data/workouts | Out-Null
+          Copy-Item data/workouts/*.fit dist/SimpleTrainer/data/workouts/
+          Compress-Archive -Path dist/SimpleTrainer -DestinationPath dist/SimpleTrainer-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimpleTrainer-windows
+          path: dist/SimpleTrainer-windows.zip
+          if-no-files-found: error
+
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest       # Apple Silicon (M1 and later)
+          - runner: macos-15-intel     # older Intel Macs
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        env:
+          PYTHON: python
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '0.1.0' }}
+        run: |
+          export APP_VERSION="${APP_VERSION#v}"
+          bash packaging/build-mac.sh
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          for t in tests/test_app.py tests/test_loose_erg.py tests/test_offline.py; do
+            .venv-mac/bin/python "$t"
+          done
+      - name: Check the app starts
+        run: dist/SimpleTrainer.app/Contents/MacOS/SimpleTrainer --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimpleTrainer-mac-${{ runner.arch }}
+          path: dist/SimpleTrainer-mac-*.zip
+          if-no-files-found: error
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 web/bundle.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimpleTrainer-web
+          path: dist/SimpleTrainer-web.html
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac, web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Simple Trainer ${{ github.ref_name }}
+          body_path: .github/release-notes.md
+          files: out/*
